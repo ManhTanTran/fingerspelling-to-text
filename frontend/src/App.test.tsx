@@ -20,6 +20,8 @@ const predictionPayload = {
   hand_detection_rate: 0.94,
   selected_hand: "right",
   feature_dim: 126,
+  feature_shape: [60, 126],
+  preprocessing_pipeline: "mediapipe_normalized_xyz_plus_frame_delta_126d",
   coordinate_adapter: "pixel_xy_preserve_z",
   coordinate_compatibility_verified: false,
   stage_timings_ms: { model_forward: 5, ctc_decode: 1 },
