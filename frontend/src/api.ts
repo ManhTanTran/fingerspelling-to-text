@@ -65,32 +65,131 @@ export type RecognitionResponse = PredictionResponse | ContinuousTranslationResp
 
 export type ApiError = { status: "error"; message: string; details?: unknown };
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+export type ServiceHealth = {
+  reachable: boolean;
+  videoInferenceReady: boolean;
+  availableModels: string[];
+  blockers: string[];
+  openfsBlocker: string | null;
+  continuousConfigured: boolean;
+  continuousBlockers: string[];
+  continuousPipeline: string | null;
+  continuousPoseDevice: string | null;
+  /** "warm" keeps models loaded between requests; "per_request" loads them every time. */
+  continuousMode: string | null;
+  continuousWarmState: string | null;
+  continuousLoaded: boolean;
+  textCorrectionEnabled: boolean;
+  textCorrectionModel: string | null;
+  /** True when the endpoint answered but does not look like this project's API. */
+  unexpectedService: boolean;
+};
+
+export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+
+export const OFFLINE_HEALTH: ServiceHealth = {
+  reachable: false,
+  videoInferenceReady: false,
+  availableModels: [],
+  blockers: [],
+  openfsBlocker: null,
+  continuousConfigured: false,
+  continuousBlockers: [],
+  continuousPipeline: null,
+  continuousPoseDevice: null,
+  continuousMode: null,
+  continuousWarmState: null,
+  continuousLoaded: false,
+  textCorrectionEnabled: false,
+  textCorrectionModel: null,
+  unexpectedService: false,
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object";
+const stringList = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+
+/** Parses GET /health defensively; missing fields are treated as unavailable. */
+export function parseHealth(payload: unknown, ok: boolean): ServiceHealth {
+  if (!isRecord(payload)) return { ...OFFLINE_HEALTH, reachable: true, unexpectedService: true };
+  const continuous = isRecord(payload.continuous_asl) ? payload.continuous_asl : {};
+  const openfs = isRecord(payload.openfs) ? payload.openfs : {};
+  const correction = isRecord(payload.text_correction) ? payload.text_correction : {};
+  return {
+    reachable: true,
+    videoInferenceReady: ok && payload.video_inference_ready === true,
+    availableModels: stringList(payload.available_models),
+    blockers: stringList(payload.blockers),
+    openfsBlocker: typeof openfs.blocker === "string" ? openfs.blocker : null,
+    continuousConfigured: continuous.configured === true,
+    continuousBlockers: stringList(continuous.blockers),
+    continuousPipeline: typeof continuous.pipeline === "string" ? continuous.pipeline : null,
+    continuousPoseDevice: typeof continuous.pose_device === "string" ? continuous.pose_device : null,
+    continuousMode: typeof continuous.mode === "string" ? continuous.mode : null,
+    continuousWarmState: typeof continuous.warm_state === "string" ? continuous.warm_state : null,
+    continuousLoaded: continuous.loaded === true,
+    textCorrectionEnabled: correction.enabled === true,
+    textCorrectionModel: typeof correction.model === "string" ? correction.model : null,
+    unexpectedService: !("video_inference_ready" in payload),
+  };
+}
+
+export async function fetchHealth(signal?: AbortSignal): Promise<ServiceHealth> {
+  try {
+    const response = await fetch(`${API_BASE_URL}/health`, { signal });
+    const payload: unknown = await response.json().catch(() => null);
+    return parseHealth(payload, response.ok);
+  } catch {
+    return OFFLINE_HEALTH;
+  }
+}
+
+function describeHttpError(status: number, payload: unknown, fallback: string): string {
+  const serverMessage = isRecord(payload) && typeof payload.message === "string" ? payload.message : "";
+  const hint: Record<number, string> = {
+    400: "The video could not be processed.",
+    413: "The video is larger than the 100 MB upload limit.",
+    415: "Only MP4 or WebM videos are accepted.",
+    422: "The request was rejected by the service.",
+    503: "The model needed for this task is not available on the service.",
+  };
+  if (serverMessage) return hint[status] && status !== 400 ? `${hint[status]} ${serverMessage}` : serverMessage;
+  return hint[status] ?? `${fallback} (HTTP ${status}).`;
+}
+
+function isAbort(cause: unknown) {
+  return cause instanceof DOMException && cause.name === "AbortError";
+}
+
+export class RequestCancelledError extends Error {
+  constructor() {
+    super("Request cancelled.");
+    this.name = "RequestCancelledError";
+  }
+}
 
 export async function recognizeVideo(
   file: File,
   hand: "left" | "right" | "auto" = "auto",
   model: "bigru" | "openfs" = "bigru",
+  options: { llmCorrect?: boolean; signal?: AbortSignal } = {},
 ): Promise<PredictionResponse> {
   const body = new FormData();
   body.append("file", file, file.name);
   if (hand !== "auto") body.append("hand", hand);
   body.append("model", model);
+  if (options.llmCorrect !== undefined) body.append("llm_correct", options.llmCorrect ? "true" : "false");
 
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}/predict`, { method: "POST", body });
-  } catch {
+    response = await fetch(`${API_BASE_URL}/predict`, { method: "POST", body, signal: options.signal });
+  } catch (cause) {
+    if (isAbort(cause)) throw new RequestCancelledError();
     throw new Error(`Cannot reach the recognition service at ${API_BASE_URL}. Start FastAPI and try again.`);
   }
 
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok) {
-    const message =
-      payload && typeof payload === "object" && "message" in payload && typeof payload.message === "string"
-        ? payload.message
-        : `Recognition failed with HTTP ${response.status}.`;
-    throw new Error(message);
+    throw new Error(describeHttpError(response.status, payload, "Recognition failed"));
   }
   if (
     !payload ||
@@ -104,24 +203,24 @@ export async function recognizeVideo(
   return payload as PredictionResponse;
 }
 
-export async function translateContinuousVideo(file: File): Promise<ContinuousTranslationResponse> {
+export async function translateContinuousVideo(
+  file: File,
+  options: { signal?: AbortSignal } = {},
+): Promise<ContinuousTranslationResponse> {
   const body = new FormData();
   body.append("file", file, file.name);
 
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}/continuous-translate`, { method: "POST", body });
-  } catch {
+    response = await fetch(`${API_BASE_URL}/continuous-translate`, { method: "POST", body, signal: options.signal });
+  } catch (cause) {
+    if (isAbort(cause)) throw new RequestCancelledError();
     throw new Error(`Cannot reach the continuous ASL service at ${API_BASE_URL}. Start FastAPI and try again.`);
   }
 
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok) {
-    const message =
-      payload && typeof payload === "object" && "message" in payload && typeof payload.message === "string"
-        ? payload.message
-        : `Continuous ASL translation failed with HTTP ${response.status}.`;
-    throw new Error(message);
+    throw new Error(describeHttpError(response.status, payload, "Continuous ASL translation failed"));
   }
   if (
     !payload || typeof payload !== "object" ||

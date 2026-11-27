@@ -1,5 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { recognizeVideo, translateContinuousVideo, type RecognitionResponse } from "./api";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  API_BASE_URL,
+  OFFLINE_HEALTH,
+  RequestCancelledError,
+  fetchHealth,
+  recognizeVideo,
+  translateContinuousVideo,
+  type ContinuousSegmentResponse,
+  type RecognitionResponse,
+  type ServiceHealth,
+} from "./api";
 
 type Status = "ready" | "recording" | "processing" | "prediction" | "error";
 type CaptureMode = "camera" | "upload";
@@ -30,6 +40,7 @@ type LiveWindowView = {
   state: LiveWindowStatus;
   model: string;
   prediction?: string;
+  rawPrediction?: string;
   latencyMs?: number;
   message?: string;
 };
@@ -39,6 +50,7 @@ type LiveWindowJob = {
   file: File;
   hand: "left" | "right" | "auto";
   model: "bigru" | "openfs";
+  llmCorrect: boolean;
 };
 
 const statusCopy: Record<Status, string> = {
@@ -49,6 +61,14 @@ const statusCopy: Record<Status, string> = {
   error: "Recognition needs attention",
 };
 
+const liveWindowStateCopy: Record<LiveWindowStatus, string> = {
+  queued: "Queued",
+  processing: "Recognizing",
+  complete: "Done",
+  error: "Failed",
+  skipped: "Skipped",
+};
+
 const serviceStatusCopy: Record<ServiceStatus, string> = {
   checking: "Checking",
   ready: "Online",
@@ -56,7 +76,12 @@ const serviceStatusCopy: Record<ServiceStatus, string> = {
   offline: "Offline",
 };
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+/**
+ * Fingerspelling (BiGRU/OpenFS via /predict) is hidden from the main UI; the product
+ * focuses on continuous ASL. Set VITE_ENABLE_FINGERSPELLING=true to bring it back.
+ * The backend /predict endpoint is unchanged.
+ */
+const FINGERSPELLING_ENABLED = import.meta.env.VITE_ENABLE_FINGERSPELLING === "true";
 const MAX_LIVE_WORK = 2;
 const MAX_LIVE_TIMELINE = 12;
 const MIN_LIVE_WINDOW_SECONDS = 1.5;
@@ -66,6 +91,17 @@ const LIVE_IDLE_THRESHOLD_MS = 2_000;
 const LIVE_MAX_WINDOW_MS = 115_000;
 const LIVE_MOTION_RATIO_THRESHOLD = 0.025;
 const LIVE_PIXEL_DELTA_THRESHOLD = 28;
+
+/** Product mark: a clip cut into segments, with one segment in the data hue. */
+function BrandMark() {
+  return (
+    <svg className="brand-mark" viewBox="0 0 22 22" aria-hidden="true">
+      <rect x="1" y="7" width="6" height="8" rx="1.5" />
+      <rect className="brand-mark-active" x="8" y="7" width="8" height="8" rx="1.5" />
+      <rect x="17" y="7" width="4" height="8" rx="1.5" />
+    </svg>
+  );
+}
 
 function LandmarkMark() {
   const points = [
@@ -84,6 +120,67 @@ function LandmarkMark() {
   );
 }
 
+function formatClock(milliseconds: number) {
+  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+  return `${Math.floor(seconds / 60).toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
+}
+
+type CapabilityState = "ready" | "missing" | "unknown";
+
+function continuousLoadCopy(health: ServiceHealth) {
+  if (health.continuousMode !== "warm") return "models load per request";
+  if (health.continuousLoaded) return "models loaded";
+  if (health.continuousWarmState === "starting") return "loading models…";
+  if (health.continuousWarmState === "failed") return "warm-up failed, will retry on first clip";
+  return "models load on first clip";
+}
+
+function CapabilityRow({ label, state, detail }: { label: string; state: CapabilityState; detail: string }) {
+  const stateLabel = state === "ready" ? "Available" : state === "missing" ? "Unavailable" : "Unknown";
+  return (
+    <li className={`capability capability-${state}`}>
+      <span className="capability-dot" aria-hidden="true" />
+      <span className="capability-copy"><strong>{label}</strong><small>{detail}</small></span>
+      <span className="capability-state">{stateLabel}</span>
+    </li>
+  );
+}
+
+function SegmentTimeline({
+  segments,
+  duration,
+  activeIndex,
+  onSeek,
+}: {
+  segments: ContinuousSegmentResponse[];
+  duration: number;
+  activeIndex: number | null;
+  onSeek: (segment: ContinuousSegmentResponse) => void;
+}) {
+  if (!segments.length || duration <= 0) return null;
+  return (
+    <div className="segment-track" role="group" aria-label="Segment positions in the clip">
+      {segments.map((segment, position) => {
+        const left = Math.min(100, (segment.start_seconds / duration) * 100);
+        const width = Math.max(0.8, Math.min(100 - left, ((segment.end_seconds - segment.start_seconds) / duration) * 100));
+        return (
+          <button
+            key={segment.index}
+            type="button"
+            className={`segment-track-item ${activeIndex === segment.index ? "is-active" : ""}`}
+            style={{ left: `${left}%`, width: `${width}%`, "--i": position } as CSSProperties}
+            onClick={() => onSeek(segment)}
+            aria-label={`Play segment ${position + 1}, ${segment.start_seconds.toFixed(1)} to ${segment.end_seconds.toFixed(1)} seconds`}
+            title={`Segment ${position + 1}: ${segment.start_seconds.toFixed(1)}–${segment.end_seconds.toFixed(1)} s`}
+          >
+            <span aria-hidden="true">{position + 1}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 function App() {
   const [activeMode, setActiveMode] = useState<AppMode>("clip");
   const [status, setStatus] = useState<Status>("ready");
@@ -99,7 +196,7 @@ function App() {
   const [model, setModel] = useState<"bigru" | "openfs">("bigru");
   const [openfsAvailable, setOpenfsAvailable] = useState(false);
   const [continuousAslAvailable, setContinuousAslAvailable] = useState(false);
-  const [clipTask, setClipTask] = useState<ClipTask>("fingerspelling");
+  const [clipTask, setClipTask] = useState<ClipTask>(FINGERSPELLING_ENABLED ? "fingerspelling" : "continuous_asl");
   const [error, setError] = useState("");
   const [cameraError, setCameraError] = useState("");
   const [cameraOn, setCameraOn] = useState(false);
@@ -116,6 +213,19 @@ function App() {
   const [liveDraftText, setLiveDraftText] = useState("");
   const [liveWindows, setLiveWindows] = useState<LiveWindowView[]>([]);
   const [liveError, setLiveError] = useState("");
+  const [health, setHealth] = useState<ServiceHealth>(OFFLINE_HEALTH);
+  const [llmCorrect, setLlmCorrect] = useState(true);
+  const [processingElapsedMs, setProcessingElapsedMs] = useState(0);
+  const [activeSegment, setActiveSegment] = useState<number | null>(null);
+  const [notice, setNotice] = useState("");
+  const [previewError, setPreviewError] = useState(false);
+  const recognitionAbortRef = useRef<AbortController | null>(null);
+  const processingStartedAtRef = useRef<number | null>(null);
+  const selectedVideoRef = useRef<HTMLVideoElement>(null);
+  const segmentStopAtRef = useRef<number | null>(null);
+  const liveLlmCorrectRef = useRef(true);
+  const modeTabsRef = useRef<HTMLElement>(null);
+  const [tabIndicator, setTabIndicator] = useState<{ x: number; width: number } | null>(null);
   const cameraRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -148,28 +258,29 @@ function App() {
 
   const checkService = useCallback(async () => {
     setServiceStatus("checking");
-    try {
-      const response = await fetch(`${API_BASE_URL}/health`);
-      const payload: unknown = await response.json().catch(() => null);
-      const ready = response.ok && payload !== null && typeof payload === "object" &&
-        "video_inference_ready" in payload && payload.video_inference_ready === true;
-      const availableModels = (() => {
-        if (payload === null || typeof payload !== "object" || !("available_models" in payload)) return null;
-        const candidate: unknown = payload.available_models;
-        return Array.isArray(candidate) ? candidate as unknown[] : null;
-      })();
-      const hasOpenfs = availableModels?.includes("openfs") ?? false;
-      const hasContinuousAsl = availableModels?.includes("continuous_asl") ?? false;
-      if (availableModels !== null) setOpenfsAvailable(hasOpenfs);
-      if (availableModels !== null) setContinuousAslAvailable(hasContinuousAsl);
-      if (hasOpenfs && !modelChoiceInitializedRef.current && !modelChoiceTouchedRef.current) {
-        setModel("openfs");
-        modelChoiceInitializedRef.current = true;
-      }
-      setServiceStatus(ready ? "ready" : "not_ready");
-    } catch {
+    const next = await fetchHealth();
+    setHealth(next);
+    if (!next.reachable) {
+      setOpenfsAvailable(false);
+      setContinuousAslAvailable(false);
       setServiceStatus("offline");
+      return;
     }
+    const hasOpenfs = next.availableModels.includes("openfs");
+    const hasContinuousAsl = next.availableModels.includes("continuous_asl");
+    setOpenfsAvailable(hasOpenfs);
+    setContinuousAslAvailable(hasContinuousAsl);
+    if (hasOpenfs && !modelChoiceInitializedRef.current && !modelChoiceTouchedRef.current) {
+      setModel("openfs");
+      modelChoiceInitializedRef.current = true;
+    }
+    if (!hasOpenfs) setModel((current) => current === "openfs" ? "bigru" : current);
+    if (FINGERSPELLING_ENABLED && !hasContinuousAsl) setClipTask((current) => {
+      if (current === "continuous_asl") setNotice("Continuous ASL became unavailable on the service, so the task was switched back to fingerspelling.");
+      return "fingerspelling";
+    });
+    const ready = FINGERSPELLING_ENABLED ? next.videoInferenceReady : hasContinuousAsl;
+    setServiceStatus(ready ? "ready" : "not_ready");
   }, []);
 
   const logEvent = useCallback((event: EventName, details?: InteractionEvent["details"]) => {
@@ -187,10 +298,16 @@ function App() {
   useEffect(() => {
     void checkService();
     const interval = window.setInterval(() => void checkService(), 30000);
-    return () => window.clearInterval(interval);
+    const onFocus = () => void checkService();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
+    };
   }, [checkService]);
 
   useEffect(() => {
+    setPreviewError(false);
     if (!videoFile) {
       setPreviewUrl("");
       return;
@@ -224,6 +341,90 @@ function App() {
     return () => window.clearInterval(interval);
   }, [liveActive]);
 
+  useEffect(() => {
+    if (status !== "processing") return;
+    const update = () => {
+      const startedAt = processingStartedAtRef.current;
+      setProcessingElapsedMs(startedAt ? performance.now() - startedAt : 0);
+    };
+    update();
+    const interval = window.setInterval(update, 500);
+    return () => window.clearInterval(interval);
+  }, [status]);
+
+  useEffect(() => () => recognitionAbortRef.current?.abort(), []);
+
+  // Place the sliding underline under the active Clip / Live tab (and keep it there on resize).
+  useLayoutEffect(() => {
+    const measure = () => {
+      const nav = modeTabsRef.current;
+      const active = nav?.querySelector<HTMLElement>("button.is-active");
+      if (!nav || !active) return;
+      setTabIndicator({ x: active.offsetLeft, width: active.offsetWidth });
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    void document.fonts?.ready.then(measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [activeMode]);
+
+  useEffect(() => {
+    const closeServiceMenu = (event: Event) => {
+      const menu = document.querySelector<HTMLDetailsElement>(".service-menu");
+      if (!menu?.open) return;
+      if (event instanceof KeyboardEvent) {
+        if (event.key !== "Escape") return;
+        menu.open = false;
+        menu.querySelector("summary")?.focus();
+        return;
+      }
+      if (!menu.contains(event.target as Node)) menu.open = false;
+    };
+    document.addEventListener("keydown", closeServiceMenu);
+    document.addEventListener("pointerdown", closeServiceMenu);
+    return () => {
+      document.removeEventListener("keydown", closeServiceMenu);
+      document.removeEventListener("pointerdown", closeServiceMenu);
+    };
+  }, []);
+
+  const continuousSegments = prediction && "segments" in prediction ? prediction.segments : null;
+
+  useEffect(() => {
+    const video = selectedVideoRef.current;
+    if (!video || !continuousSegments) {
+      setActiveSegment(null);
+      return;
+    }
+    const onTimeUpdate = () => {
+      const time = video.currentTime;
+      const current = continuousSegments.find((segment) => time >= segment.start_seconds && time < segment.end_seconds);
+      setActiveSegment(current?.index ?? null);
+      if (segmentStopAtRef.current !== null && time >= segmentStopAtRef.current) {
+        segmentStopAtRef.current = null;
+        video.pause();
+      }
+    };
+    const onPause = () => { segmentStopAtRef.current = null; };
+    video.addEventListener("timeupdate", onTimeUpdate);
+    video.addEventListener("seeked", onTimeUpdate);
+    video.addEventListener("pause", onPause);
+    return () => {
+      video.removeEventListener("timeupdate", onTimeUpdate);
+      video.removeEventListener("seeked", onTimeUpdate);
+      video.removeEventListener("pause", onPause);
+    };
+  }, [continuousSegments, previewUrl]);
+
+  const playSegment = (segment: ContinuousSegmentResponse) => {
+    const video = selectedVideoRef.current;
+    if (!video) return;
+    video.currentTime = segment.start_seconds;
+    segmentStopAtRef.current = segment.end_seconds;
+    setActiveSegment(segment.index);
+    void video.play().catch(() => undefined);
+  };
+
   const updateLiveWindow = (sequence: number, update: Partial<LiveWindowView>) => {
     setLiveWindows((current) => current.map((item) =>
       item.sequence === sequence ? { ...item, ...update } : item,
@@ -245,13 +446,14 @@ function App() {
         updateLiveWindow(job.sequence, { state: "processing", message: "Sending segment to the local model…" });
         const startedAt = performance.now();
         try {
-          const result = await recognizeVideo(job.file, job.hand, job.model);
+          const result = await recognizeVideo(job.file, job.hand, job.model, { llmCorrect: job.llmCorrect });
           const latencyMs = performance.now() - startedAt;
           if (job.runId === liveRunIdRef.current) {
             updateLiveWindow(job.sequence, {
               state: "complete",
               model: result.model_version,
               prediction: result.prediction,
+              rawPrediction: result.correction_applied ? result.raw_prediction : undefined,
               latencyMs,
               message: result.prediction.trim() ? undefined : "The model returned an empty draft.",
             });
@@ -321,7 +523,7 @@ function App() {
     const extension = mimeType.includes("mp4") ? "mp4" : "webm";
     const file = new File([blob], `live-segment-${sequence}.${extension}`, { type: mimeType });
     addLiveWindow({ sequence, durationSeconds, state: "queued", model: modelLabel });
-    liveQueueRef.current.push({ sequence, runId, file, hand: handSnapshot, model: modelSnapshot });
+    liveQueueRef.current.push({ sequence, runId, file, hand: handSnapshot, model: modelSnapshot, llmCorrect: liveLlmCorrectRef.current });
     setLiveQueueCount(liveQueueRef.current.length + (liveProcessingRef.current ? 1 : 0));
     void processLiveQueue();
   };
@@ -441,6 +643,7 @@ function App() {
       liveBoundaryPendingRef.current = false;
       liveMotionPendingRef.current = false;
       liveStartedAtRef.current = Date.now();
+      liveLlmCorrectRef.current = llmCorrect && health.textCorrectionEnabled;
       liveActiveRef.current = true;
       for (const track of stream.getVideoTracks()) {
         track.addEventListener("ended", () => {
@@ -610,6 +813,17 @@ function App() {
     setStatus("ready");
   };
 
+  const chooseClipTask = (next: ClipTask) => {
+    if (next === clipTask || status === "processing" || status === "recording") return;
+    setClipTask(next);
+    setPrediction(null);
+    setDraftText("");
+    setBrowserElapsedMs(null);
+    setError("");
+    setNotice("");
+    setStatus("ready");
+  };
+
   const startCamera = async () => {
     setCameraError("");
     try {
@@ -697,17 +911,26 @@ function App() {
 
   const runRecognition = async () => {
     if (!videoFile || status === "processing") return;
+    const hadPrediction = Boolean(prediction);
+    const controller = new AbortController();
+    recognitionAbortRef.current = controller;
+    processingStartedAtRef.current = performance.now();
+    setProcessingElapsedMs(0);
     setStatus("processing");
     setError("");
+    setNotice("");
     setCopyMessage("");
     setBrowserElapsedMs(null);
     editStartedRef.current = false;
-    logEvent(prediction ? "retry" : "recognition_started", { source: "video" });
+    logEvent(hadPrediction ? "retry" : "recognition_started", { source: "video", task: clipTask });
     try {
       const browserStarted = performance.now();
       const result = clipTask === "continuous_asl"
-        ? await translateContinuousVideo(videoFile)
-        : await recognizeVideo(videoFile, hand, model);
+        ? await translateContinuousVideo(videoFile, { signal: controller.signal })
+        : await recognizeVideo(videoFile, hand, model, {
+          llmCorrect: llmCorrect && health.textCorrectionEnabled,
+          signal: controller.signal,
+        });
       setBrowserElapsedMs(performance.now() - browserStarted);
       setPrediction(result);
       setDraftText(result.prediction);
@@ -715,12 +938,24 @@ function App() {
       logEvent("recognition_completed", { elapsed_ms: Math.round(result.processing_time_ms) });
       logEvent("prediction_received", { characters: result.prediction.length });
     } catch (cause) {
+      if (cause instanceof RequestCancelledError) {
+        setStatus(hadPrediction ? "prediction" : "ready");
+        setNotice("Stopped waiting for this result. The service may still finish the job in the background; its result will be ignored.");
+        logEvent("recognition_completed", { outcome: "cancelled" });
+        return;
+      }
       const message = cause instanceof Error ? cause.message : "Recognition failed. Check the video and try again.";
       setError(message);
       setStatus("error");
       logEvent("recognition_completed", { outcome: "error" });
+      void checkService();
+    } finally {
+      if (recognitionAbortRef.current === controller) recognitionAbortRef.current = null;
+      processingStartedAtRef.current = null;
     }
   };
+
+  const cancelRecognition = () => recognitionAbortRef.current?.abort();
 
   const confirmDraft = () => {
     const text = draftText.trim();
@@ -730,6 +965,7 @@ function App() {
     setDraftText("");
     setPrediction(null);
     setBrowserElapsedMs(null);
+    setCopyMessage("");
     setStatus("ready");
     editStartedRef.current = false;
     logEvent("confirm", { characters: text.length });
@@ -781,9 +1017,24 @@ function App() {
     try {
       await navigator.clipboard.writeText(confirmedText);
       setCopyMessage("Copied");
+      return;
     } catch {
-      setCopyMessage("Copy is unavailable in this browser context.");
+      // Fall back to a selection-based copy below.
     }
+    const target = document.getElementById(activeMode === "clip" ? "confirmed-text" : "live-confirmed-text") as HTMLTextAreaElement | null;
+    if (target) {
+      target.focus();
+      target.select();
+      let copied = false;
+      try {
+        copied = document.execCommand("copy");
+      } catch {
+        copied = false;
+      }
+      setCopyMessage(copied ? "Copied" : "Text selected — press Ctrl+C (⌘C on Mac) to copy.");
+      return;
+    }
+    setCopyMessage("Copy is unavailable in this browser context.");
   };
 
   const exportEvents = () => {
@@ -807,6 +1058,7 @@ function App() {
 
   const editConfirmed = (value: string) => {
     setConfirmedText(value);
+    setCopyMessage("");
     logEvent("text_modified", { characters: value.length });
   };
 
@@ -824,16 +1076,16 @@ function App() {
   const confirmedPhrases = confirmedText.split(/\n+/).filter((phrase) => phrase.trim());
   const currentStep = prediction || confirmedText ? 2 : videoFile ? 1 : 0;
   const clipWorkflowSteps = [
-    { title: "Add a clip", detail: "Record or upload", complete: Boolean(videoFile || prediction || confirmedText) },
-    { title: "Create a draft", detail: "Run recognition", complete: Boolean(prediction || confirmedText) },
-    { title: "Review and confirm", detail: "Keep the text you approve", complete: Boolean(confirmedText) },
+    { title: "Add a clip", complete: Boolean(videoFile || prediction || confirmedText) },
+    { title: clipTask === "continuous_asl" ? "Translate" : "Recognize", complete: Boolean(prediction || confirmedText) },
+    { title: "Review", complete: Boolean(confirmedText) },
   ].map((step, index) => ({ ...step, current: index === currentStep }));
   const liveHasResults = liveWindows.some((item) => item.state === "complete");
   const liveCurrentStep = confirmedText ? 2 : liveHasResults || liveQueueCount > 0 ? 1 : 0;
   const liveWorkflowSteps = [
-    { title: "Start live", detail: "Open webcam", complete: liveActive || liveHasResults || Boolean(liveDraftText) },
-    { title: "Read segments", detail: "Detect movement and pauses", complete: liveHasResults || Boolean(liveDraftText) },
-    { title: "Review and confirm", detail: "Keep the text you approve", complete: Boolean(confirmedText) },
+    { title: "Start live", complete: liveActive || liveHasResults || Boolean(liveDraftText) },
+    { title: "Read segments", complete: liveHasResults || Boolean(liveDraftText) },
+    { title: "Review", complete: Boolean(confirmedText) },
   ].map((step, index) => ({ ...step, current: index === liveCurrentStep }));
   const workflowSteps = activeMode === "clip" ? clipWorkflowSteps : liveWorkflowSteps;
   const modeSwitchLocked = liveStarting || liveActive || liveStopping || status === "recording" || status === "processing";
@@ -848,7 +1100,9 @@ function App() {
         : liveError
           ? "Live mode needs attention"
           : "Live mode ready";
-  const headingStatus = activeMode === "clip" ? statusCopy[status] : liveStatusText;
+  const headingStatus = activeMode === "clip"
+    ? (status === "processing" && clipTask === "continuous_asl" ? "Segmenting and translating the clip" : statusCopy[status])
+    : FINGERSPELLING_ENABLED ? liveStatusText : "Not available yet";
   const headingStatusClass = activeMode === "clip"
     ? `status-${status}`
     : liveActive || liveStarting
@@ -858,8 +1112,29 @@ function App() {
         : liveError
           ? "status-error"
           : "status-ready";
-  const elapsedLiveSeconds = Math.floor(liveElapsedMs / 1000);
-  const liveClock = `${Math.floor(elapsedLiveSeconds / 60).toString().padStart(2, "0")}:${(elapsedLiveSeconds % 60).toString().padStart(2, "0")}`;
+  const liveClock = formatClock(liveElapsedMs);
+  const sampledSegments = continuousSegments?.filter((segment) => segment.sampled_frame_count < segment.frame_count).length ?? 0;
+  const headingSubline = activeMode === "live"
+    ? FINGERSPELLING_ENABLED
+      ? "Sign continuously. Short pauses create draft segments; review the text before you keep it."
+      : "Webcam translation with DGS + Uni-Sign is planned. Use Clip to translate a recording today."
+    : status === "processing"
+      ? `Translating ${downloadName}. Results arrive together when every segment is done.`
+      : prediction && continuousSegments
+        ? `${continuousSegments.length} ${continuousSegments.length === 1 ? "segment" : "segments"} in a ${prediction.input_duration_seconds.toFixed(1)} s clip · ${sampledSegments
+          ? `${sampledSegments} shortened to ${continuousSegments.find((segment) => segment.sampled_frame_count < segment.frame_count)?.sampled_frame_count ?? 256} frames for Uni-Sign`
+          : "every segment translated at full length"}`
+        : prediction
+          ? "Draft ready. Edit it, then confirm the text you want to keep."
+          : status === "error"
+            ? "The last attempt failed. The clip is kept, so you can retry."
+            : videoFile
+              ? `${downloadName} is ready to translate.`
+              : confirmedText
+                ? "Draft confirmed. Add another clip, or copy the final text."
+                : clipTask === "continuous_asl"
+                  ? "Add a signing clip. DGS splits it into segments and Uni-Sign translates each one into an English draft."
+                  : "Upload or record a fingerspelling clip, review the model draft, then confirm the text you want to keep.";
   const liveMotionLabel = liveMotionState === "signing"
     ? "Movement detected"
     : liveMotionState === "pausing"
@@ -871,81 +1146,153 @@ function App() {
       <div className="app-shell" id="top">
         <header className="topbar">
           <a className="brand" href="#top" aria-label="FSboard home">
-            <span className="brand-mark" aria-hidden="true"><i /><i /><i /><i /></span>
+            <BrandMark />
             <span>FSboard</span>
           </a>
-          <div className="topbar-right">
-            <span className="model-pill">
-              {activeMode === "clip" && clipTask === "continuous_asl"
-                ? "DGS + Uni-Sign"
-                : model === "openfs" ? "OpenFS" : "BiGRU + CTC"}
-              <span>{activeMode === "clip" && clipTask === "continuous_asl"
-                ? "ASL"
-                : model === "openfs" ? "42D" : "126D"}</span>
-            </span>
-            <button className={`service-pill service-${serviceStatus}`} type="button" onClick={() => void checkService()} title="Check the local recognition service" aria-live="polite">
-              <i />{serviceStatusCopy[serviceStatus]}
+          <span className="topbar-scope">
+            {!FINGERSPELLING_ENABLED || (activeMode === "clip" && clipTask === "continuous_asl")
+              ? "ASL → English · DGS + Uni-Sign"
+              : `Fingerspelling · ${model === "openfs" ? "OpenFS" : "BiGRU + CTC"}`}
+          </span>
+          <nav className="mode-tabs" role="tablist" aria-label="Choose translation mode" ref={modeTabsRef}>
+            {tabIndicator && (
+              <span
+                className="mode-tab-indicator"
+                aria-hidden="true"
+                style={{ width: tabIndicator.width, transform: `translateX(${tabIndicator.x}px)` }}
+              />
+            )}
+            <button
+              id="clip-mode-tab"
+              className={activeMode === "clip" ? "is-active" : ""}
+              type="button"
+              role="tab"
+              aria-selected={activeMode === "clip"}
+              aria-controls="clip-mode-panel"
+              disabled={modeSwitchLocked}
+              onClick={() => setActiveMode("clip")}
+            >
+              Clip
             </button>
-            <a className="quiet-link" href={`${API_BASE_URL}/health`} target="_blank" rel="noreferrer">Service details</a>
-            <a className="quiet-link" href="/?demo=live">Live Lab · demo tự động</a>
+            <button
+              id="live-mode-tab"
+              className={activeMode === "live" ? "is-active" : ""}
+              type="button"
+              role="tab"
+              aria-selected={activeMode === "live"}
+              aria-controls="live-mode-panel"
+              disabled={modeSwitchLocked}
+              onClick={() => setActiveMode("live")}
+            >
+              Live{!FINGERSPELLING_ENABLED && <span className="tab-note">not yet</span>}
+            </button>
+          </nav>
+          <div className="topbar-right">
+            <details className="service-menu">
+              <summary className={`service-pill service-${serviceStatus}`} aria-label={`Recognition service: ${serviceStatusCopy[serviceStatus]}. Show model availability`}>
+                <i aria-hidden="true" /><span aria-live="polite">{serviceStatusCopy[serviceStatus]}</span>
+              </summary>
+              <div className="service-panel">
+                <div className="service-panel-heading">
+                  <strong>Recognition service</strong>
+                  <span className="service-endpoint">{API_BASE_URL}</span>
+                </div>
+                {!health.reachable ? (
+                  <p className="service-panel-message">The service did not respond. Start FastAPI, then check again.</p>
+                ) : health.unexpectedService ? (
+                  <p className="service-panel-message">This address answered, but not with the FSboard API. Check <code>VITE_API_BASE_URL</code>.</p>
+                ) : (
+                  <ul className="capability-list">
+                    <CapabilityRow
+                      label="Continuous ASL (DGS + Uni-Sign)"
+                      state={continuousAslAvailable ? "ready" : "missing"}
+                      detail={continuousAslAvailable
+                        ? `Clip only · ${continuousLoadCopy(health)}${health.continuousPoseDevice ? ` · pose on ${health.continuousPoseDevice.toUpperCase()}` : ""}`
+                        : health.continuousBlockers[0] ?? "Not configured on the service"}
+                    />
+                    {FINGERSPELLING_ENABLED && (
+                      <>
+                        <CapabilityRow
+                          label="BiGRU + CTC fingerspelling"
+                          state={health.availableModels.includes("bigru") && health.videoInferenceReady ? "ready" : "missing"}
+                          detail={health.blockers[0] ?? "Clip and Live · 126D MediaPipe features"}
+                        />
+                        <CapabilityRow
+                          label="OpenFS fingerspelling"
+                          state={openfsAvailable ? "ready" : "missing"}
+                          detail={openfsAvailable ? "Clip and Live · experimental" : health.openfsBlocker ?? "Not loaded by the service"}
+                        />
+                        <CapabilityRow
+                          label="Text suggestion (OpenRouter)"
+                          state={health.textCorrectionEnabled ? "ready" : "missing"}
+                          detail={health.textCorrectionEnabled ? `Fingerspelling only · ${health.textCorrectionModel ?? "model not reported"}` : "No API key configured"}
+                        />
+                      </>
+                    )}
+                  </ul>
+                )}
+                <div className="service-panel-actions">
+                  <button className="text-button" type="button" onClick={() => void checkService()} disabled={serviceStatus === "checking"}>Check again</button>
+                  <a className="quiet-link" href={`${API_BASE_URL}/health`} target="_blank" rel="noreferrer">Raw /health</a>
+                </div>
+              </div>
+            </details>
+            {FINGERSPELLING_ENABLED && <a className="quiet-link" href="/?demo=live">Live Lab (auto demo)</a>}
           </div>
         </header>
 
         <section className="page-heading" aria-labelledby="page-title">
           <div>
-            <h1 id="page-title">Sign-to-text workspace</h1>
-            <p>{activeMode === "clip"
-              ? "Upload or record a signing clip, review the model draft, then confirm the text you want to keep."
-          : "Sign continuously. Short pauses create draft segments; review the text before you keep it."}</p>
+            <h1 id="page-title">{activeMode === "clip" ? "Clip translation" : "Live translation"}</h1>
+            <p>{headingSubline}</p>
           </div>
-          <span className={`page-state ${headingStatusClass}`} aria-live="polite">{headingStatus}</span>
+          <div className="page-heading-side">
+            {(activeMode === "clip" || FINGERSPELLING_ENABLED) && (
+              <ol className="step-track" aria-label={activeMode === "clip" ? "Clip translation steps" : "Live recognition steps"}>
+                {workflowSteps.map((step) => (
+                  <li key={step.title} className={`${step.current ? "is-current" : ""} ${step.complete ? "is-complete" : ""}`} aria-current={step.current ? "step" : undefined}>
+                    {step.title}
+                  </li>
+                ))}
+              </ol>
+            )}
+            <span className={`page-state ${headingStatusClass}`} aria-live="polite">{headingStatus}</span>
+          </div>
         </section>
 
-        <nav className="app-mode-tabs" role="tablist" aria-label="Choose translation mode">
-          <button
-            id="clip-mode-tab"
-            className={activeMode === "clip" ? "is-active" : ""}
-            type="button"
-            role="tab"
-            aria-selected={activeMode === "clip"}
-            aria-controls="clip-mode-panel"
-            disabled={modeSwitchLocked}
-            onClick={() => setActiveMode("clip")}
-          >
-            <strong>Clip</strong><span>Upload or record a signing clip</span>
-          </button>
-          <button
-            id="live-mode-tab"
-            className={activeMode === "live" ? "is-active" : ""}
-            type="button"
-            role="tab"
-            aria-selected={activeMode === "live"}
-            aria-controls="live-mode-panel"
-            disabled={modeSwitchLocked}
-            onClick={() => setActiveMode("live")}
-          >
-            <strong>Live</strong><span>Automatic segments from webcam signing</span>
-          </button>
-        </nav>
-
-        <nav className="workflow-steps" aria-label={activeMode === "clip" ? "Clip recognition workflow" : "Live recognition workflow"}>
-          {workflowSteps.map((step) => (
-            <div key={step.title} className={`workflow-step ${step.current ? "is-current" : ""} ${step.complete ? "is-complete" : ""}`} aria-current={step.current ? "step" : undefined}>
-              <span className="workflow-mark" aria-hidden="true" />
-              <span className="workflow-copy"><strong>{step.title}</strong><small>{step.detail}</small></span>
-            </div>
-          ))}
-        </nav>
-
         {activeMode === "clip" ? (
-        <section className="workbench" id="clip-mode-panel" role="tabpanel" aria-labelledby="clip-mode-tab" aria-label="Clip recognition workspace">
+        <section className={`workbench ${prediction && status !== "processing" ? "has-result" : ""}`} id="clip-mode-panel" role="tabpanel" aria-labelledby="clip-mode-tab" aria-label="Clip recognition workspace">
           <div className="capture-column">
             <div className="section-heading">
               <h2>Your clip</h2>
               {status === "recording" && <span className="recording-label"><i />Recording</span>}
             </div>
 
-            <div className="capture-mode-switch" role="group" aria-label="Choose a video input method">
+            {!FINGERSPELLING_ENABLED && !continuousAslAvailable && (
+              <div className="task-banner is-unavailable">
+                <small>{serviceStatus === "checking"
+                  ? "Checking whether the service has the continuous ASL pipeline…"
+                  : `Continuous ASL is not available on the service${health.continuousBlockers[0] ? `: ${health.continuousBlockers[0]}` : ". Open the status menu for details."}`}</small>
+              </div>
+            )}
+            {FINGERSPELLING_ENABLED && (
+            <fieldset className="task-picker" disabled={status === "processing" || status === "recording"}>
+              <legend>What is in the clip?</legend>
+              <label className={`task-option ${clipTask === "fingerspelling" ? "is-selected" : ""}`}>
+                <input type="radio" name="clip-task" value="fingerspelling" checked={clipTask === "fingerspelling"} onChange={() => chooseClipTask("fingerspelling")} />
+                <span><strong>Fingerspelling</strong><small>Letters spelled with one hand · FSBoard models</small></span>
+              </label>
+              <label className={`task-option ${clipTask === "continuous_asl" ? "is-selected" : ""} ${continuousAslAvailable ? "" : "is-unavailable"}`}>
+                <input type="radio" name="clip-task" value="continuous_asl" checked={clipTask === "continuous_asl"} disabled={!continuousAslAvailable} onChange={() => chooseClipTask("continuous_asl")} aria-describedby="continuous-task-detail" />
+                <span>
+                  <strong>Continuous ASL → English <em>experimental</em></strong>
+                  <small id="continuous-task-detail">{continuousAslAvailable ? "Signed sentences · split into segments, then translated" : "Not configured on the service"}</small>
+                </span>
+              </label>
+            </fieldset>
+            )}
+
+            <div className="capture-mode-switch" role="group" aria-label="Choose a video input method" data-mode={captureMode === "upload" ? "upload" : "camera"}>
               <button className={captureMode === "camera" ? "is-selected" : ""} type="button" aria-pressed={captureMode === "camera"} onClick={() => chooseCaptureMode("camera")} disabled={status === "recording" || status === "processing" || Boolean(videoFile && captureMode !== "camera")}>Record with camera</button>
               <button className={captureMode === "upload" ? "is-selected" : ""} type="button" aria-pressed={captureMode === "upload"} onClick={() => chooseCaptureMode("upload")} disabled={status === "recording" || status === "processing" || Boolean(videoFile && captureMode !== "upload")}>Upload a clip</button>
             </div>
@@ -953,25 +1300,37 @@ function App() {
 
             <div className={`preview-frame ${cameraOn && !videoFile ? "preview-camera" : ""}`}>
               {videoFile && previewUrl ? (
-                <video key={previewUrl} className="selected-video" src={previewUrl} controls playsInline />
+                <>
+                  <video key={previewUrl} ref={selectedVideoRef} className="selected-video" src={previewUrl} controls playsInline aria-label={`Selected clip: ${downloadName}`} onError={() => setPreviewError(true)} onLoadedData={() => setPreviewError(false)} />
+                  {previewError && <p className="preview-error" role="status">This browser cannot play the clip's codec. Recognition still runs on the service; segment buttons will only move the playhead.</p>}
+                </>
               ) : cameraOn ? (
                 <video ref={attachCameraVideo} className="camera-video" autoPlay muted playsInline aria-label="Camera preview" />
               ) : (
                 <div className="empty-preview">
                   <div className="landmark-disc"><LandmarkMark /></div>
                   <div>
-                    <p>Keep one signing hand visible</p>
-                    <span>Frame the hand from wrist to fingertips in clear light.</span>
+                    <p>{clipTask === "continuous_asl" ? "Keep your upper body and both hands in frame" : "Keep one signing hand visible"}</p>
+                    <span>{clipTask === "continuous_asl" ? "Face the camera in clear light; pose is read from the whole upper body." : "Frame the hand from wrist to fingertips in clear light."}</span>
                   </div>
                 </div>
               )}
-              {status === "processing" && <div className="processing-shade"><span className="spinner" /><span>Reading the movement</span></div>}
+              {status === "processing" && <div className="processing-shade"><span className="spinner" aria-hidden="true" /><span>{clipTask === "continuous_asl" ? "Segmenting and translating…" : "Reading the movement"} · {formatClock(processingElapsedMs)}</span></div>}
               {status === "recording" && <span className="recording-indicator"><i />Recording</span>}
             </div>
 
+            {continuousSegments && videoFile && prediction && (
+              <SegmentTimeline
+                segments={continuousSegments}
+                duration={prediction.input_duration_seconds}
+                activeIndex={activeSegment}
+                onSeek={playSegment}
+              />
+            )}
+
             <div className="file-row">
               <span className="file-name" title={downloadName}>{downloadName}</span>
-              {videoFile && <button className="text-button" type="button" onClick={removeClip}>Remove clip</button>}
+              {videoFile && <button className="text-button" type="button" onClick={removeClip} disabled={status === "processing"}>Remove clip</button>}
             </div>
 
             <div className="capture-actions">
@@ -987,69 +1346,53 @@ function App() {
                   </>
                 )
               ) : (
-                <label className="button button-primary upload-button">
+                <label className={`button ${videoFile ? "button-secondary" : "button-primary"} upload-button ${status === "processing" ? "is-disabled" : ""}`}>
                   {videoFile ? "Choose another clip" : "Choose video file"}
-                  <input type="file" accept="video/mp4,video/webm,.mp4,.webm" onChange={(event) => { selectFile(event.currentTarget.files?.[0]); event.currentTarget.value = ""; }} aria-label="Upload MP4 or WebM video" />
+                  <input type="file" disabled={status === "processing"} accept="video/mp4,video/webm,.mp4,.webm" onChange={(event) => { selectFile(event.currentTarget.files?.[0]); event.currentTarget.value = ""; }} aria-label="Upload MP4 or WebM video" />
                 </label>
               )}
               {captureMode === "camera" && <span className="capture-hint">Camera opens only when you choose.</span>}
             </div>
             {cameraError && <p className="inline-error" role="alert">{cameraError}</p>}
 
+            {clipTask === "fingerspelling" && (
             <div className="clip-settings">
-              <div className="hand-setting model-setting">
-                <label htmlFor="clip-task">Recognition task</label>
-                <select
-                  id="clip-task"
-                  value={clipTask}
-                  onChange={(event) => {
-                    const next = event.currentTarget.value as ClipTask;
-                    setClipTask(next);
-                    setPrediction(null);
-                    setDraftText("");
-                    setStatus("ready");
-                  }}
-                  disabled={status === "processing" || status === "recording"}
-                >
-                  <option value="fingerspelling">Fingerspelling · FSBoard</option>
-                  <option value="continuous_asl" disabled={!continuousAslAvailable}>
-                    Continuous ASL → English{continuousAslAvailable ? " · experimental" : " · not configured"}
-                  </option>
-                </select>
-              </div>
               {clipTask === "fingerspelling" ? (
                 <>
                   <div className="hand-setting model-setting">
                     <label htmlFor="recognition-model">Recognition model</label>
-                    <select id="recognition-model" value={model} onChange={(event) => { modelChoiceTouchedRef.current = true; setModel(event.currentTarget.value as typeof model); }}>
+                    <select id="recognition-model" disabled={status === "processing" || status === "recording"} value={model} onChange={(event) => { modelChoiceTouchedRef.current = true; setModel(event.currentTarget.value as typeof model); }}>
                       <option value="bigru">BiGRU + CTC · baseline</option>
                       {openfsAvailable && <option value="openfs">OpenFS · experimental</option>}
                     </select>
                   </div>
                   <div className="hand-setting">
                     <label htmlFor="hand-side">Signing hand</label>
-                    <select id="hand-side" value={hand} onChange={(event) => setHand(event.currentTarget.value as typeof hand)}>
+                    <select id="hand-side" disabled={status === "processing" || status === "recording"} value={hand} onChange={(event) => setHand(event.currentTarget.value as typeof hand)}>
                       <option value="auto">Choose automatically</option>
                       <option value="left">Left hand</option>
                       <option value="right">Right hand</option>
                     </select>
                   </div>
                 </>
-              ) : (
-                <p className="model-note continuous-asl-note">
-                  DGS/How2Sign predicts sentence cuts; Uni-Sign translates each cut. Full-clip processing may take a few minutes.
-                </p>
-              )}
+              ) : null}
               <span className="format-note">MP4 or WebM · up to 100 MB · 120 seconds</span>
             </div>
+            )}
+            {clipTask === "fingerspelling" && health.textCorrectionEnabled && (
+              <label className="toggle-row">
+                <input type="checkbox" checked={llmCorrect} onChange={(event) => setLlmCorrect(event.currentTarget.checked)} disabled={status === "processing" || status === "recording"} />
+                <span><strong>Suggest spelling fixes with OpenRouter</strong><small>Sends only the recognized text, never video. The raw model output stays visible.</small></span>
+              </label>
+            )}
             {clipTask === "fingerspelling" && model === "openfs" && <p className="model-note">OpenFS is experimental. Landmark extraction can take longer than the clip.</p>}
           </div>
 
           <section className="review-column" aria-label="Prediction and final text">
             <div className="review-heading">
               <div>
-                <h2>Review your text</h2>
-                <p>Model output stays editable until you confirm it.</p>
+                <h2>Review</h2>
+                <p>Play each segment against its translation, edit the draft, then confirm.</p>
               </div>
               {prediction && <span className="review-status">Needs review</span>}
             </div>
@@ -1060,12 +1403,32 @@ function App() {
                   <h3 id="draft-heading">Draft</h3>
                   {prediction && <span className="model-chip">{prediction.model_version}</span>}
                 </div>
-                {prediction ? (
+                {status !== "processing" && prediction ? (
                   <>
-                    <p className="original-prediction">{("segments" in prediction) ? "Raw Uni-Sign output:" : "Raw recognizer output:"} <q>{(prediction.raw_prediction ?? prediction.prediction) || "(no text decoded)"}</q></p>
+                    {"segments" in prediction ? (
+                      <details className="raw-output">
+                        <summary>Raw Uni-Sign output</summary>
+                        <p className="original-prediction"><q>{prediction.raw_prediction || "(no text decoded)"}</q></p>
+                      </details>
+                    ) : (
+                      <p className="original-prediction">Raw recognizer output: <q>{(prediction.raw_prediction ?? prediction.prediction) || "(no text decoded)"}</q></p>
+                    )}
                     {prediction.correction_applied && <p className="original-prediction">OpenRouter suggestion ({prediction.correction_model}): <q>{prediction.prediction}</q></p>}
                     <label className="sr-only" htmlFor="draft-text">Edit predicted text</label>
-                    <textarea id="draft-text" value={draftText} onChange={(event) => editDraft(event.currentTarget.value)} placeholder="Edit the prediction before confirming" />
+                    <textarea
+                      id="draft-text"
+                      value={draftText}
+                      onChange={(event) => editDraft(event.currentTarget.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+                          event.preventDefault();
+                          confirmDraft();
+                        }
+                      }}
+                      placeholder="Edit the prediction before confirming"
+                      aria-describedby="draft-shortcut"
+                    />
+                    <p className="sr-only" id="draft-shortcut">Press Control and Enter to confirm the draft.</p>
                     <div className="prediction-meta">
                       <span>{("segments" in prediction)
                         ? `${prediction.segment_count} sentence segments · ${prediction.input_frames} frames · ${prediction.input_duration_seconds.toFixed(1)} s`
@@ -1073,17 +1436,25 @@ function App() {
                       <span>{prediction.processing_time_ms.toFixed(0)} ms backend · {browserElapsedMs?.toFixed(0) ?? "—"} ms browser · {prediction.device}</span>
                     </div>
                     {"segments" in prediction && (
-                      <details className="continuous-segment-details">
-                        <summary>Sentence-by-sentence translations ({prediction.segments.length})</summary>
-                        <ol className="continuous-segment-list">
-                          {prediction.segments.map((segment) => (
-                            <li key={segment.index}>
-                              <span>{segment.start_seconds.toFixed(1)}–{segment.end_seconds.toFixed(1)} s</span>
-                              <strong>{segment.translation || "(no text decoded)"}</strong>
-                              <small>{segment.frame_count} frames · Uni-Sign sampled {segment.sampled_frame_count}</small>
-                            </li>
-                          ))}
-                        </ol>
+                      <details className="continuous-segment-details" open>
+                        <summary>Segment translations ({prediction.segments.length})</summary>
+                        {prediction.segments.length === 0 ? (
+                          <p className="segment-empty">The segmenter returned no segments for this clip.</p>
+                        ) : (
+                          <ol className="continuous-segment-list">
+                            {prediction.segments.map((segment, position) => (
+                              <li key={segment.index} className={activeSegment === segment.index ? "is-active" : ""} style={{ "--i": position } as CSSProperties}>
+                                <div className="segment-row-heading">
+                                  <span className="segment-number">{position + 1}</span>
+                                  <span>{segment.start_seconds.toFixed(1)}–{segment.end_seconds.toFixed(1)} s</span>
+                                  <button className="text-button segment-play" type="button" onClick={() => playSegment(segment)} disabled={!previewUrl} aria-label={`Play segment ${position + 1} in the clip`}>Play</button>
+                                </div>
+                                <strong>{segment.translation || "(no text decoded)"}</strong>
+                                <small>{segment.frame_count} frames · Uni-Sign used {segment.sampled_frame_count}{segment.sampled_frame_count < segment.frame_count ? " (sampled)" : ""}</small>
+                              </li>
+                            ))}
+                          </ol>
+                        )}
                       </details>
                     )}
                     <details className="timing-details">
@@ -1091,19 +1462,61 @@ function App() {
                       <dl>{Object.entries(prediction.stage_timings_ms).map(([stage, milliseconds]) => <div key={stage}><dt>{stage.replaceAll("_", " ")}</dt><dd>{milliseconds.toFixed(1)} ms</dd></div>)}</dl>
                     </details>
                   </>
-                ) : (
-                  <div className="draft-empty">
-                    <span className="empty-mark" aria-hidden="true" />
-                    <div><strong>No draft yet</strong><p>Add a clip and run recognition. You can edit the result before keeping it.</p></div>
+                ) : status === "processing" ? (
+                  <div className="processing-panel" role="status" aria-live="polite">
+                    <div className="processing-panel-heading">
+                      <span className="spinner spinner-dark" aria-hidden="true" />
+                      <strong>{clipTask === "continuous_asl" ? "Segmenting and translating" : "Recognizing fingerspelling"}</strong>
+                      <span className="processing-clock">{formatClock(processingElapsedMs)}</span>
+                    </div>
+                    <div className="progress-indeterminate" aria-hidden="true"><span /></div>
+                    <ol className="processing-stages">
+                      {(clipTask === "continuous_asl"
+                        ? ["Upload the clip", "DGS: pose and segment boundaries", "Uni-Sign: RTMPose pose", "Uni-Sign: per-segment translation"]
+                        : ["Upload the clip", "Hand landmarks", "Recognizer and decoding", ...(llmCorrect && health.textCorrectionEnabled ? ["OpenRouter text suggestion"] : [])]
+                      ).map((stage) => <li key={stage}>{stage}</li>)}
+                    </ol>
+                    <p>The service runs these steps in a single request and reports timings only when it finishes, so live stage progress is not available.</p>
                   </div>
+                ) : (
+                  <>
+                    <div className="draft-empty">
+                      <span className="empty-mark" aria-hidden="true" />
+                      <div>
+                        <strong>No draft yet</strong>
+                        <p>{videoFile
+                          ? `Press “${clipTask === "continuous_asl" ? "Translate clip" : "Recognize video"}” to create an editable draft.`
+                          : "Add a clip first. You can edit the result before keeping it."}</p>
+                      </div>
+                    </div>
+                    {clipTask === "continuous_asl" && (
+                      <>
+                        <dl className="pipeline-facts" aria-label="What happens to the clip">
+                          <div><dt>Segments</dt><dd>DGS finds likely sentence boundaries across the whole clip</dd></div>
+                          <div><dt>Translation</dt><dd>Uni-Sign translates each segment to English on its own</dd></div>
+                          <div><dt>Accepted</dt><dd>MP4 or WebM · up to 100 MB · 120 s</dd></div>
+                        </dl>
+                        <p className="model-note">Processing takes longer than the clip itself, about 1.5–3× its length with the models loaded. All segments arrive together; boundaries are model estimates, not ground truth.</p>
+                      </>
+                    )}
+                  </>
                 )}
                 {error && <p className="inline-error" role="alert">{error}</p>}
+                {notice && <p className="inline-notice" role="status">{notice}</p>}
                 <div className="draft-actions">
-                  <button className="button button-primary" type="button" onClick={() => void runRecognition()} disabled={!videoFile || status === "processing" || status === "recording"}>
-                    {status === "processing" ? <><span className="button-spinner" /> Recognizing…</> : prediction || status === "error" ? "Retry recognition" : "Recognize video"}
-                  </button>
-                  <button className="button button-secondary" type="button" onClick={confirmDraft} disabled={!draftText.trim() || !prediction}>Confirm text</button>
+                  {status === "processing" ? (
+                    <button className="button button-secondary" type="button" onClick={cancelRecognition}>Stop waiting</button>
+                  ) : (
+                    <button className="button button-primary" type="button" onClick={() => void runRecognition()} disabled={!videoFile || status === "recording" || serviceStatus === "offline" || (clipTask === "continuous_asl" && !continuousAslAvailable)}>
+                      {prediction || status === "error"
+                        ? "Retry recognition"
+                        : clipTask === "continuous_asl" ? "Translate clip" : "Recognize video"}
+                    </button>
+                  )}
+                  <button className="button button-secondary" type="button" onClick={confirmDraft} disabled={!draftText.trim() || !prediction || status === "processing"} aria-keyshortcuts="Control+Enter">Confirm text</button>
                 </div>
+                {!videoFile && status !== "processing" && <p className="action-hint">Add a clip to enable recognition.</p>}
+                {videoFile && serviceStatus === "offline" && status !== "processing" && <p className="action-hint">The recognition service is offline. Start FastAPI, then use the status button to check again.</p>}
                 {prediction && <p className="coordinate-warning">{"segments" in prediction
                   ? prediction.note
                   : "Feature compatibility with FSboard training data is not verified."}</p>}
@@ -1129,12 +1542,40 @@ function App() {
                   <button className="text-button" type="button" onClick={() => void copyText()} disabled={!confirmedText}>Copy text</button>
                   <span aria-live="polite">{copyMessage}</span>
                   <button className="text-button" type="button" onClick={undo} disabled={!history.length} title="Undo the last confirmed phrase or clear action">Undo</button>
-                  <button className="text-button text-danger" type="button" onClick={clearAll} disabled={(!confirmedText && !draftText && !videoFile && !liveDraftText && !liveWindows.length) || liveActive || liveStarting}>Clear</button>
+                  <button className="text-button text-danger" type="button" onClick={clearAll} disabled={(!confirmedText && !draftText && !videoFile && !liveDraftText && !liveWindows.length) || liveActive || liveStarting || status === "processing" || status === "recording"}>Clear</button>
                 </div>
               </section>
             </div>
           </section>
         </section>
+        ) : !FINGERSPELLING_ENABLED ? (
+          <section className="live-planned" id="live-mode-panel" role="tabpanel" aria-labelledby="live-mode-tab">
+            <div className="live-planned-intro">
+              <span className="live-planned-badge">Not available yet</span>
+              <h2>Live continuous ASL translation</h2>
+              <p>Live mode will use the same DGS + Uni-Sign models as Clip mode. It is not connected yet, so nothing here uses your camera.</p>
+            </div>
+            <div className="live-planned-grid">
+              <section aria-labelledby="live-today-heading">
+                <h3 id="live-today-heading">Available today</h3>
+                <ol className="pipeline-steps">
+                  <li><strong>Record or upload a clip</strong><span>Clip mode can record from the webcam, then send the whole clip</span></li>
+                  <li><strong>DGS segmenter</strong><span>Finds likely sentence boundaries across the complete clip</span></li>
+                  <li><strong>Uni-Sign translator</strong><span>Translates each segment; you review and confirm the draft</span></li>
+                </ol>
+              </section>
+              <section aria-labelledby="live-planned-heading">
+                <h3 id="live-planned-heading">Planned for Live</h3>
+                <ol className="pipeline-steps">
+                  <li><strong>Stream webcam frames</strong><span>Pose is extracted while you sign</span></li>
+                  <li><strong>DGS closes a segment</strong><span>A boundary is emitted when a sentence appears to end</span></li>
+                  <li><strong>Uni-Sign translates it</strong><span>Each closed segment is added to the draft for review</span></li>
+                </ol>
+                <p className="live-planned-note">Open question before this works: the current DGS setup estimates the number of sentences from the full clip length, which a live stream does not have yet.</p>
+              </section>
+            </div>
+            <button className="button button-primary" type="button" onClick={() => setActiveMode("clip")}>Translate a clip instead</button>
+          </section>
         ) : (
           <section className="workbench live-workbench" id="live-mode-panel" role="tabpanel" aria-labelledby="live-mode-tab" aria-label="Automatic live recognition workspace">
             <section className="capture-column live-capture-column" aria-labelledby="live-camera-heading">
@@ -1161,7 +1602,7 @@ function App() {
               <div className="live-settings" aria-live="polite">
                 <div className="live-setting-copy">
                   <strong>Automatic segments</strong>
-                  <span>Start on movement · finish after 2 seconds without movement</span>
+                  <span>Motion-based · not a sign or sentence detector</span>
                 </div>
                 <span className={`live-motion-badge live-motion-${liveMotionState}`}>
                   {liveActive ? liveMotionLabel : "Ready"}{liveActive && <span className="live-clock">{liveClock}</span>}
@@ -1199,7 +1640,30 @@ function App() {
                 <span className="capture-hint">The local model receives a segment after each detected pause.</span>
               </div>
               {liveError && <p className="inline-error" role="alert">{liveError}</p>}
-              <p className="live-scope-note">Boundaries use visible pixel movement, not sign or word meaning. A still hand can end a segment after 2 seconds; background movement can delay it. Review predictions before keeping them.</p>
+              <section className="live-howto" aria-labelledby="live-howto-heading">
+                <h3 id="live-howto-heading">How Live works today</h3>
+                <dl className="live-facts">
+                  <div>
+                    <dt>Segment boundaries</dt>
+                    <dd>Pixel movement in the browser. A segment starts on movement and ends after {LIVE_IDLE_THRESHOLD_MS / 1000} s of stillness (max {Math.round(LIVE_MAX_WINDOW_MS / 1000)} s). It does not understand signs or words.</dd>
+                  </div>
+                  <div>
+                    <dt>Recognizer</dt>
+                    <dd>{model === "openfs" ? "OpenFS" : "BiGRU + CTC"} fingerspelling model, one request to <code>/predict</code> per segment{health.textCorrectionEnabled && llmCorrect ? ", plus an OpenRouter text suggestion" : ""}.</dd>
+                  </div>
+                  <div>
+                    <dt>Continuous ASL</dt>
+                    <dd>Not connected to Live. DGS + Uni-Sign needs the whole clip, so use <button className="inline-link" type="button" onClick={() => setActiveMode("clip")} disabled={modeSwitchLocked}>Clip mode</button> for signed sentences.</dd>
+                  </div>
+                </dl>
+                <p>Background movement can delay a boundary; a held handshape can end one early. Review every segment before keeping it.</p>
+              </section>
+              {health.textCorrectionEnabled && (
+                <label className="toggle-row">
+                  <input type="checkbox" checked={llmCorrect} onChange={(event) => setLlmCorrect(event.currentTarget.checked)} disabled={liveActive || liveStarting || liveStopping} />
+                  <span><strong>Suggest spelling fixes with OpenRouter</strong><small>Sends only recognized text per segment, never video.</small></span>
+                </label>
+              )}
             </section>
 
             <section className="review-column live-review-column" aria-label="Live draft and final text">
@@ -1250,9 +1714,10 @@ function App() {
                       <li key={item.sequence} className={`live-window live-window-${item.state}`}>
                         <div className="live-window-heading">
                           <strong>Segment {item.sequence}</strong>
-                          <span>{item.durationSeconds.toFixed(1)}s · {item.state}</span>
+                          <span className={`live-window-state state-${item.state}`}>{item.durationSeconds.toFixed(1)} s · {liveWindowStateCopy[item.state]}</span>
                         </div>
                         {item.prediction && <p className="live-window-prediction">{item.prediction}</p>}
+                        {item.rawPrediction !== undefined && item.rawPrediction !== item.prediction && <p className="live-window-message">Raw model output: <q>{item.rawPrediction || "(empty)"}</q></p>}
                         {item.message && <p className="live-window-message">{item.message}</p>}
                         <div className="live-window-meta">
                           <span>{item.model}</span>
