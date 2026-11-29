@@ -15,6 +15,9 @@ from fingerspelling.video.video_to_features import VideoFeatures, video_to_featu
 
 LOGGER = logging.getLogger(__name__)
 
+# Retry only when the initially locked hand is mostly absent from the clip.
+AUTO_HAND_RETRY_MIN_COVERAGE = 0.5
+
 
 @dataclass(frozen=True)
 class VideoInferenceResult:
@@ -34,6 +37,8 @@ class VideoInferenceResult:
     hand_detection_rate: float
     selected_hand: str
     feature_dim: int
+    feature_shape: list[int]
+    preprocessing_pipeline: str
     coordinate_adapter: str
     coordinate_compatibility_verified: bool
     stage_timings_ms: dict[str, float]
@@ -85,6 +90,42 @@ class VideoInferenceService:
             max_upload_bytes=self.max_upload_bytes,
             max_pixels=self.max_pixels,
         )
+        video_pipeline_ms = video.timings.total_ms
+        hand_retry_ms = 0.0
+        if (
+            forced_side is None
+            and video.detection_rate < AUTO_HAND_RETRY_MIN_COVERAGE
+            and video.selected_hand in ("left", "right")
+        ):
+            alternate_side = "left" if video.selected_hand == "right" else "right"
+            retry_started = time.perf_counter()
+            try:
+                alternate = self.video_processor(
+                    path,
+                    self.hand_model_path,
+                    input_dim=self.predictor.checkpoint.input_dim,
+                    forced_side=alternate_side,
+                    coordinate_adapter=self.coordinate_adapter,
+                    max_duration_seconds=self.max_duration_seconds,
+                    max_upload_bytes=self.max_upload_bytes,
+                    max_pixels=self.max_pixels,
+                )
+            except ValueError as exc:
+                if "no usable signing-hand landmarks" not in str(exc):
+                    raise
+                LOGGER.info("Auto hand retry found no %s-hand landmarks", alternate_side)
+            else:
+                if alternate.detection_rate > video.detection_rate:
+                    LOGGER.info(
+                        "Auto hand retry selected %s after coverage improved %.1f%% -> %.1f%%",
+                        alternate_side,
+                        video.detection_rate * 100,
+                        alternate.detection_rate * 100,
+                    )
+                    video = alternate
+            finally:
+                hand_retry_ms = (time.perf_counter() - retry_started) * 1000
+                video_pipeline_ms += hand_retry_ms
         prediction = self.predictor.predict_features(video.features)
         processing_time_ms = (time.perf_counter() - started) * 1000
         duration = video.metadata.decoded_frame_count / video.metadata.fps
@@ -97,7 +138,8 @@ class VideoInferenceService:
             "model_forward": round(prediction.model_forward_ms, 3),
             "ctc_decode": round(prediction.ctc_decode_ms, 3),
             "model_inference": round(prediction.latency_ms, 3),
-            "video_pipeline_total": round(video.timings.total_ms, 3),
+            "video_pipeline_total": round(video_pipeline_ms, 3),
+            "auto_hand_retry": round(hand_retry_ms, 3),
             "backend_processing_total": round(processing_time_ms, 3),
         }
         result = VideoInferenceResult(
@@ -117,6 +159,12 @@ class VideoInferenceService:
             hand_detection_rate=round(video.detection_rate, 6),
             selected_hand=video.selected_hand,
             feature_dim=int(video.features.shape[1]),
+            feature_shape=[int(size) for size in video.features.shape],
+            preprocessing_pipeline=(
+                "mediapipe_normalized_xyz_plus_frame_delta_126d"
+                if self.predictor.checkpoint.input_dim == 126
+                else "mediapipe_normalized_xyz_63d"
+            ),
             coordinate_adapter=video.coordinate_adapter,
             coordinate_compatibility_verified=False,
             stage_timings_ms=timings,

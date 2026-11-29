@@ -2,7 +2,7 @@
 
 ## Product surface
 
-The main web app is a sign-to-text workbench with two modes: a clip workflow and continuous webcam workflow. It is used while a signer and a non-signer review a shared text draft. The primary task is operating the capture, recognition, review, and confirmation controls.
+The main web app is an ASL video-to-text workbench. The signer uploads or records either a short sentence clip or a longer video; they review the model draft or timestamped transcript, confirm the text, and can show approved text to the conversation partner. Webcam streaming and YouTube live translation are outside the current product scope.
 
 ## Direction
 
@@ -20,8 +20,8 @@ Use a calm, light work surface for ordinary laptop and mobile use. Borrow the wa
 
 ## Composition and behavior
 
-- Keep clip and live modes visible as peer tabs; retain the workflow steps beneath them.
-- Use a two-column desktop workbench: capture and settings on the left, editable draft and confirmed text on the right. Stack these areas on narrow screens.
+- Use one video workflow with clear guidance for a sentence clip or a complete longer video.
+- Use a two-column desktop workbench: capture and settings on the left, editable draft/transcript and confirmed text on the right. Stack these areas on narrow screens.
 - Keep the draft visually distinct from confirmed text. Show model output, timing, model limitations, segment history, and errors where they are actionable.
 - Reserve cobalt for selection and primary action. Use state text and symbols in addition to color.
 - Use one short surface transition when changing modes; honor reduced-motion preferences.

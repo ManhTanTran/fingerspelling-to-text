@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   API_BASE_URL,
   OFFLINE_HEALTH,
@@ -191,6 +191,8 @@ function App() {
   const [prediction, setPrediction] = useState<RecognitionResponse | null>(null);
   const [draftText, setDraftText] = useState("");
   const [confirmedText, setConfirmedText] = useState("");
+  const [audienceDisplayOpen, setAudienceDisplayOpen] = useState(false);
+  const [audienceFontSize, setAudienceFontSize] = useState(48);
   const [history, setHistory] = useState<string[]>([]);
   const [hand, setHand] = useState<"auto" | "left" | "right">("auto");
   const [model, setModel] = useState<"bigru" | "openfs">("bigru");
@@ -222,10 +224,9 @@ function App() {
   const recognitionAbortRef = useRef<AbortController | null>(null);
   const processingStartedAtRef = useRef<number | null>(null);
   const selectedVideoRef = useRef<HTMLVideoElement>(null);
+  const audienceDialogRef = useRef<HTMLDialogElement>(null);
   const segmentStopAtRef = useRef<number | null>(null);
   const liveLlmCorrectRef = useRef(true);
-  const modeTabsRef = useRef<HTMLElement>(null);
-  const [tabIndicator, setTabIndicator] = useState<{ x: number; width: number } | null>(null);
   const cameraRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -247,6 +248,13 @@ function App() {
   const liveRunIdRef = useRef(0);
   const liveSequenceRef = useRef(0);
   const liveFinalizeRunRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const dialog = audienceDialogRef.current;
+    if (!dialog) return;
+    if (audienceDisplayOpen && !dialog.open) dialog.showModal();
+    if (!audienceDisplayOpen && dialog.open) dialog.close();
+  }, [audienceDisplayOpen]);
 
   const attachCameraVideo = useCallback((element: HTMLVideoElement | null) => {
     cameraRef.current = element;
@@ -353,20 +361,6 @@ function App() {
   }, [status]);
 
   useEffect(() => () => recognitionAbortRef.current?.abort(), []);
-
-  // Place the sliding underline under the active Clip / Live tab (and keep it there on resize).
-  useLayoutEffect(() => {
-    const measure = () => {
-      const nav = modeTabsRef.current;
-      const active = nav?.querySelector<HTMLElement>("button.is-active");
-      if (!nav || !active) return;
-      setTabIndicator({ x: active.offsetLeft, width: active.offsetWidth });
-    };
-    measure();
-    window.addEventListener("resize", measure);
-    void document.fonts?.ready.then(measure);
-    return () => window.removeEventListener("resize", measure);
-  }, [activeMode]);
 
   useEffect(() => {
     const closeServiceMenu = (event: Event) => {
@@ -1133,7 +1127,7 @@ function App() {
               : confirmedText
                 ? "Draft confirmed. Add another clip, or copy the final text."
                 : clipTask === "continuous_asl"
-                  ? "Add a signing clip. DGS splits it into segments and Uni-Sign translates each one into an English draft."
+                  ? "Upload one ASL sentence or a complete video. DGS proposes sentence segments and Uni-Sign builds an editable English transcript."
                   : "Upload or record a fingerspelling clip, review the model draft, then confirm the text you want to keep.";
   const liveMotionLabel = liveMotionState === "signing"
     ? "Movement detected"
@@ -1154,39 +1148,6 @@ function App() {
               ? "ASL → English · DGS + Uni-Sign"
               : `Fingerspelling · ${model === "openfs" ? "OpenFS" : "BiGRU + CTC"}`}
           </span>
-          <nav className="mode-tabs" role="tablist" aria-label="Choose translation mode" ref={modeTabsRef}>
-            {tabIndicator && (
-              <span
-                className="mode-tab-indicator"
-                aria-hidden="true"
-                style={{ width: tabIndicator.width, transform: `translateX(${tabIndicator.x}px)` }}
-              />
-            )}
-            <button
-              id="clip-mode-tab"
-              className={activeMode === "clip" ? "is-active" : ""}
-              type="button"
-              role="tab"
-              aria-selected={activeMode === "clip"}
-              aria-controls="clip-mode-panel"
-              disabled={modeSwitchLocked}
-              onClick={() => setActiveMode("clip")}
-            >
-              Clip
-            </button>
-            <button
-              id="live-mode-tab"
-              className={activeMode === "live" ? "is-active" : ""}
-              type="button"
-              role="tab"
-              aria-selected={activeMode === "live"}
-              aria-controls="live-mode-panel"
-              disabled={modeSwitchLocked}
-              onClick={() => setActiveMode("live")}
-            >
-              Live{!FINGERSPELLING_ENABLED && <span className="tab-note">not yet</span>}
-            </button>
-          </nav>
           <div className="topbar-right">
             <details className="service-menu">
               <summary className={`service-pill service-${serviceStatus}`} aria-label={`Recognition service: ${serviceStatusCopy[serviceStatus]}. Show model availability`}>
@@ -1215,12 +1176,12 @@ function App() {
                         <CapabilityRow
                           label="BiGRU + CTC fingerspelling"
                           state={health.availableModels.includes("bigru") && health.videoInferenceReady ? "ready" : "missing"}
-                          detail={health.blockers[0] ?? "Clip and Live · 126D MediaPipe features"}
+                          detail={health.blockers[0] ?? "Video clips · 126D MediaPipe features"}
                         />
                         <CapabilityRow
                           label="OpenFS fingerspelling"
                           state={openfsAvailable ? "ready" : "missing"}
-                          detail={openfsAvailable ? "Clip and Live · experimental" : health.openfsBlocker ?? "Not loaded by the service"}
+                          detail={openfsAvailable ? "Video clips · experimental" : health.openfsBlocker ?? "Not loaded by the service"}
                         />
                         <CapabilityRow
                           label="Text suggestion (OpenRouter)"
@@ -1236,19 +1197,17 @@ function App() {
                   <a className="quiet-link" href={`${API_BASE_URL}/health`} target="_blank" rel="noreferrer">Raw /health</a>
                 </div>
               </div>
-            </details>
-            {FINGERSPELLING_ENABLED && <a className="quiet-link" href="/?demo=live">Live Lab (auto demo)</a>}
-          </div>
+            </details>          </div>
         </header>
 
         <section className="page-heading" aria-labelledby="page-title">
           <div>
-            <h1 id="page-title">{activeMode === "clip" ? "Clip translation" : "Live translation"}</h1>
+            <h1 id="page-title">ASL video translation</h1>
             <p>{headingSubline}</p>
           </div>
           <div className="page-heading-side">
             {(activeMode === "clip" || FINGERSPELLING_ENABLED) && (
-              <ol className="step-track" aria-label={activeMode === "clip" ? "Clip translation steps" : "Live recognition steps"}>
+              <ol className="step-track" aria-label="Video translation steps">
                 {workflowSteps.map((step) => (
                   <li key={step.title} className={`${step.current ? "is-current" : ""} ${step.complete ? "is-complete" : ""}`} aria-current={step.current ? "step" : undefined}>
                     {step.title}
@@ -1261,7 +1220,7 @@ function App() {
         </section>
 
         {activeMode === "clip" ? (
-        <section className={`workbench ${prediction && status !== "processing" ? "has-result" : ""}`} id="clip-mode-panel" role="tabpanel" aria-labelledby="clip-mode-tab" aria-label="Clip recognition workspace">
+        <section className={`workbench ${prediction && status !== "processing" ? "has-result" : ""}`} id="clip-mode-panel" aria-labelledby="page-title" aria-label="ASL video translation workspace">
           <div className="capture-column">
             <div className="section-heading">
               <h2>Your clip</h2>
@@ -1525,7 +1484,12 @@ function App() {
               <section className="confirmed-panel" aria-labelledby="final-heading">
                 <div className="panel-heading">
                   <div><h3 id="final-heading">Final text</h3><p>Text you have confirmed</p></div>
-                  <span className="confirmed-count">{confirmedText.length} characters</span>
+                  <div className="final-heading-actions">
+                    <span className="confirmed-count">{confirmedText.length} characters</span>
+                    <button className="audience-display-trigger" type="button" onClick={() => setAudienceDisplayOpen(true)} disabled={!confirmedText.trim()}>
+                      Show to audience
+                    </button>
+                  </div>
                 </div>
                 {confirmedPhrases.length > 0 && (
                   <div className="phrase-chips" aria-label="Confirmed phrases">
@@ -1732,7 +1696,12 @@ function App() {
               <section className="confirmed-panel" aria-labelledby="live-final-heading">
                 <div className="panel-heading">
                   <div><h3 id="live-final-heading">Final text</h3><p>Text you have confirmed</p></div>
-                  <span className="confirmed-count">{confirmedText.length} characters</span>
+                  <div className="final-heading-actions">
+                    <span className="confirmed-count">{confirmedText.length} characters</span>
+                    <button className="audience-display-trigger" type="button" onClick={() => setAudienceDisplayOpen(true)} disabled={!confirmedText.trim()}>
+                      Show to audience
+                    </button>
+                  </div>
                 </div>
                 {confirmedPhrases.length > 0 && (
                   <div className="phrase-chips" aria-label="Confirmed phrases">
@@ -1756,10 +1725,42 @@ function App() {
           </section>
         )}
 
+        <dialog
+          ref={audienceDialogRef}
+          className="audience-dialog"
+          aria-labelledby="audience-display-title"
+          onCancel={(event) => {
+            event.preventDefault();
+            setAudienceDisplayOpen(false);
+          }}
+        >
+          <header className="audience-display-header">
+            <div>
+              <h2 id="audience-display-title">Confirmed message</h2>
+              <p>Show this translation to the person you’re speaking with.</p>
+            </div>
+            <div className="audience-display-controls" aria-label="Display controls">
+              <button type="button" onClick={() => setAudienceFontSize((size) => Math.max(32, size - 8))} disabled={audienceFontSize <= 32} aria-label="Decrease text size">A−</button>
+              <span aria-live="polite">{audienceFontSize}px</span>
+              <button type="button" onClick={() => setAudienceFontSize((size) => Math.min(72, size + 8))} disabled={audienceFontSize >= 72} aria-label="Increase text size">A+</button>
+              <button className="audience-display-close" type="button" onClick={() => setAudienceDisplayOpen(false)}>Close display</button>
+            </div>
+          </header>
+          <div className="audience-message-frame">
+            <p className="audience-message" style={{ "--audience-font-size": `${audienceFontSize}px` } as CSSProperties}>
+              {confirmedText || "Your confirmed translation will appear here."}
+            </p>
+          </div>
+          <footer className="audience-display-footer">
+            <span>Confirmed translation</span>
+            <span>Adjust text size for comfortable reading</span>
+          </footer>
+        </dialog>
+
         <footer className="privacy-footer">
           <div className="privacy-copy">
             <strong>Your video stays temporary.</strong>
-            <span>The backend removes each uploaded clip or live segment after processing. This page does not save video by default.</span>
+            <span>The backend removes each uploaded video after processing. This page does not save video by default.</span>
           </div>
           <div className="event-consent">
             <label><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.currentTarget.checked)} /> Allow a local interaction log</label>

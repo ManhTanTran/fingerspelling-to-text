@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { API_BASE_URL } from "./api";
 
 // App reads VITE_ENABLE_FINGERSPELLING when the module loads, so each suite re-imports it.
 let App: typeof import("./App").default;
@@ -99,8 +100,6 @@ describe("Default mode: continuous ASL only", () => {
     expect(screen.queryByLabelText("Recognition model")).not.toBeInTheDocument();
     expect(screen.queryByText(/Suggest spelling fixes/)).not.toBeInTheDocument();
     expect(screen.queryByText(/BiGRU/)).not.toBeInTheDocument();
-    expect(screen.queryByText("Live Lab (auto demo)")).not.toBeInTheDocument();
-
     await user.click(screen.getByRole("button", { name: "Upload a clip" }));
     fireEvent.change(screen.getByLabelText("Upload MP4 or WebM video"), { target: { files: [new File(["video"], "sample.mp4", { type: "video/mp4" })] } });
     await user.click(screen.getByRole("button", { name: "Translate clip" }));
@@ -120,15 +119,13 @@ describe("Default mode: continuous ASL only", () => {
     expect(screen.getByRole("button", { name: "Translate clip" })).toBeDisabled();
   });
 
-  it("shows Live as planned without starting the camera", async () => {
-    const user = userEvent.setup();
+  it("keeps the default workflow focused on clips without a Live tab", async () => {
     vi.stubGlobal("fetch", makeFetchMock());
     render(<App />);
-    await user.click(screen.getByRole("tab", { name: /Live/ }));
-    expect(screen.getByRole("heading", { name: "Live continuous ASL translation" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Start live" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Translate a clip instead" }));
-    expect(screen.getByRole("tab", { name: /Clip/ })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("tab", { name: /Live/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /Live continuous ASL translation/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Record with camera" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload a clip" })).toBeInTheDocument();
   });
 });
 
@@ -160,7 +157,7 @@ describe("Fingerspelling mode (VITE_ENABLE_FINGERSPELLING=true)", () => {
     expect(screen.getByRole("textbox", { name: "Edit final text" })).toHaveValue("");
     const predictionCalls = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/predict"));
     expect(predictionCalls).toHaveLength(1);
-    expect(predictionCalls[0][0]).toBe("http://127.0.0.1:8000/predict");
+    expect(predictionCalls[0][0]).toBe(`${API_BASE_URL}/predict`);
 
     await user.clear(draft);
     await user.type(draft, "HELLO WORLD");
@@ -276,14 +273,13 @@ describe("Fingerspelling mode (VITE_ENABLE_FINGERSPELLING=true)", () => {
     expect((predictCall[1].body as FormData).get("llm_correct")).toBe("false");
   });
 
-  it("describes how Live segments are produced", async () => {
-    const user = userEvent.setup();
+  it("does not expose the Live prototype in fingerspelling clip mode", async () => {
     vi.stubGlobal("fetch", makeFetchMock());
     render(<App />);
-    await user.click(screen.getByRole("tab", { name: /Live/ }));
-    expect(screen.getByRole("heading", { name: "How Live works today" })).toBeInTheDocument();
-    expect(screen.getByText(/Pixel movement in the browser/)).toBeInTheDocument();
-    expect(screen.getByText(/Not connected to Live/)).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /Live/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "How Live works today" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Pixel movement in the browser/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Record with camera" })).toBeInTheDocument();
   });
 
 });

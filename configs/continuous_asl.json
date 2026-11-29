@@ -1,0 +1,19 @@
+{
+  "name": "dgs_how2sign_run_011_count_prior",
+  "checkpoint_sha256": "6fcec1948d150f56a92edb7bff0ff687781f89f6c05e78bd8ac1c3c7a9953930",
+  "count_prior": {
+    "intercept": 3.5959418032603985,
+    "sentences_per_second": 0.08970355395079503,
+    "fit_split": "How2Sign train, 1100 videos / 15177 sentence annotations"
+  },
+  "boundary_score": "sentence BIO P(B)",
+  "minimum_boundary_spacing_seconds": 2.0,
+  "uni_sign": {
+    "model": "how2sign_pose_only_slt",
+    "max_frames_per_segment": 256,
+    "num_beams": 4,
+    "max_new_tokens": 100,
+    "sampling_seed": 42
+  },
+  "note": "Experimental full-clip ASL pipeline. The count prior uses train annotations only; do not tune it on test videos."
+}

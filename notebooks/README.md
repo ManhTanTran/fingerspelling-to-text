@@ -1,4 +1,4 @@
-# Research notebook
+# Research notebooks
 
-`original_task3.ipynb` is a byte-for-byte copy of the supplied `task-3-day-3-baseline-setup.ipynb`. It is retained as reference; no notebook cells were executed.
-
+- `original_task3.ipynb` is a byte-for-byte copy of the supplied `task-3-day-3-baseline-setup.ipynb`; it is retained as reference.
+- `asl_continuous_model_benchmark_kaggle.ipynb` is the Kaggle-first notebook for continuous ASL model evaluation. It auto-discovers How2Sign I3D/MediaPipe/TSV inputs, supports the upstream 2023 I3D-only How2Sign baseline using a separate Python 3.8 Fairseq environment, includes the four-clip pilot outputs, and keeps Uni-Sign inference as an optional raw-MP4 path. It does not train models or download the full dataset. The I3D checkpoint is not the 2025 dual-stream SignFormer-GCN checkpoint. If Kaggle cannot install the upstream `mediapipe==0.8.10.1` pin, the notebook removes only that package from a temporary Kaggle environment file because this I3D inference path consumes precomputed I3D features; a failed partial environment is rebuilt on rerun. This workaround has not yet been verified by a Kaggle rerun.

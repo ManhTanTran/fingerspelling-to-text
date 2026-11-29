@@ -59,3 +59,9 @@ results/**
 *.h5
 *.hdf5
 
+# Local coding-agent integrations can contain private runtime state.
+.agents/
+
+# Local visual-design captures and generated comparison metadata.
+.taste-skill/
+

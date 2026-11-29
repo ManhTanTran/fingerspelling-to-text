@@ -38,6 +38,12 @@ export type ContinuousSegmentResponse = {
   sampled_frame_count: number;
   translation: string;
   boundary_score?: number | null;
+  raw_translation?: string | null;
+  video_review_decision?: "KEEP" | "REVISE" | "UNCERTAIN" | null;
+  video_review_status?: "reviewed" | "unavailable" | null;
+  video_review_suggestion?: string | null;
+  video_review_reason?: string | null;
+  video_review_latency_ms?: number | null;
 };
 
 export type ContinuousTranslationResponse = {
@@ -55,6 +61,14 @@ export type ContinuousTranslationResponse = {
   input_frames: number;
   segment_count: number;
   segments: ContinuousSegmentResponse[];
+  video_review_enabled?: boolean;
+  video_review_status?: "not_requested" | "complete" | "partial";
+  video_review_model?: string | null;
+  video_review_suggestion_count?: number;
+  video_review_completed_count?: number;
+  video_review_error_count?: number;
+  video_review_cost_usd?: number | null;
+  video_review_processing_time_ms?: number | null;
   processing_time_ms: number;
   latency_ms: number;
   stage_timings_ms: Record<string, number>;
@@ -81,6 +95,8 @@ export type ServiceHealth = {
   continuousLoaded: boolean;
   textCorrectionEnabled: boolean;
   textCorrectionModel: string | null;
+  videoReviewEnabled: boolean;
+  videoReviewModel: string | null;
   /** True when the endpoint answered but does not look like this project's API. */
   unexpectedService: boolean;
 };
@@ -102,6 +118,8 @@ export const OFFLINE_HEALTH: ServiceHealth = {
   continuousLoaded: false,
   textCorrectionEnabled: false,
   textCorrectionModel: null,
+  videoReviewEnabled: false,
+  videoReviewModel: null,
   unexpectedService: false,
 };
 
@@ -114,6 +132,7 @@ export function parseHealth(payload: unknown, ok: boolean): ServiceHealth {
   const continuous = isRecord(payload.continuous_asl) ? payload.continuous_asl : {};
   const openfs = isRecord(payload.openfs) ? payload.openfs : {};
   const correction = isRecord(payload.text_correction) ? payload.text_correction : {};
+  const videoReview = isRecord(payload.video_review) ? payload.video_review : {};
   return {
     reachable: true,
     videoInferenceReady: ok && payload.video_inference_ready === true,
@@ -129,6 +148,8 @@ export function parseHealth(payload: unknown, ok: boolean): ServiceHealth {
     continuousLoaded: continuous.loaded === true,
     textCorrectionEnabled: correction.enabled === true,
     textCorrectionModel: typeof correction.model === "string" ? correction.model : null,
+    videoReviewEnabled: videoReview.enabled === true,
+    videoReviewModel: typeof videoReview.model === "string" ? videoReview.model : null,
     unexpectedService: !("video_inference_ready" in payload),
   };
 }
@@ -205,10 +226,11 @@ export async function recognizeVideo(
 
 export async function translateContinuousVideo(
   file: File,
-  options: { signal?: AbortSignal } = {},
+  options: { videoReview?: boolean; signal?: AbortSignal } = {},
 ): Promise<ContinuousTranslationResponse> {
   const body = new FormData();
   body.append("file", file, file.name);
+  if (options.videoReview) body.append("video_review", "true");
 
   let response: Response;
   try {

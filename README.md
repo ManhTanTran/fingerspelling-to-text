@@ -22,7 +22,14 @@ The processed FSboard NPZ is stored in Google Drive, not in this checkout. Its s
 
 Each row covers 12,515 predictions. These values were recomputed from the prediction CSVs in the supplied `TASK3.zip`; they are not recomputed from checkpoint inference in this repository.
 
+## Current product direction
+
+The product focuses on recorded ASL video: short clips containing one sentence and longer uploaded videos that are segmented into sentence-like units before translation. The experimental continuous-ASL pipeline uses the DGS How2Sign segmenter followed by Uni-Sign; OpenFS and BiGRU remain fingerspelling experiments. Webcam streaming and live YouTube translation are outside the current scope. See [the pipeline report](docs/CONTINUOUS_ASL_PIPELINE_INTEGRATION.md) for model setup, evaluation limits, and current upload constraints.
+
 ## Setup
+
+For a clean-clone checklist, local-only model requirements, run commands, and the limits of the
+recorded real-video results, see [the reproducibility guide](docs/REPRODUCIBILITY.md).
 
 Use Python 3.10 or newer. Install the core package and development tools:
 
@@ -107,6 +114,8 @@ uvicorn --app-dir . backend.app.main:app --host 127.0.0.1 --port 8000
 ```
 
 The API exposes `GET /health`, `GET /model-info`, and `POST /predict` with multipart field `file` and optional `hand`. Uploads are limited to 100 MB, 120 seconds, and about 16.8 megapixels per frame by default, copied to a temporary directory, and removed after inference. It does not retain videos. The API and CLI use the same `VideoInferenceService`.
+
+Optional spelling post-processing uses OpenRouter after local recognition. Put `OPENROUTER_API_KEY` in the ignored root `.env`; `OPENROUTER_MODEL` defaults to `openai/gpt-oss-20b`. Restart FastAPI after editing the file. Text correction sends only the recognizer's text. A separate experimental video reviewer can send resized, silent video segments plus draft text to OpenRouter when a caller explicitly sets `video_review=true` on `/continuous-translate`; it is off by default and is not exposed in the main UI. The 297-stream research script also sends video when it is deliberately run with an API key. Review the provider and recording consent before enabling either path. The response preserves the raw prediction, and correction failures fall back to the original draft. `/health` reports whether the features are configured. Do not put the key in the extension, frontend, or a committed file.
 
 FastAPI loads the local checkpoint once at startup and does not contact Google Drive per request. Keep the local 126D checkpoint available even when the dataset and evaluation artifacts live in Drive.
 

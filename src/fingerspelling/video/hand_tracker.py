@@ -64,7 +64,10 @@ class SigningHandTracker:
                 "python -m pip install -e '.[video]'"
             ) from exc
 
-        base_options = mp_python.BaseOptions(model_asset_path=str(self.model_asset_path))
+        # Pass the model as bytes: MediaPipe's native path resolution aborts the whole
+        # process when the path (or working directory) contains non-ASCII characters,
+        # e.g. a checkout under "D:\Work\Tương tác người máy".
+        base_options = mp_python.BaseOptions(model_asset_buffer=self.model_asset_path.read_bytes())
         options = vision.HandLandmarkerOptions(
             base_options=base_options,
             running_mode=vision.RunningMode.VIDEO,

@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Phụ đề ASL Fingerspelling</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="header">
+        <div class="brand-mark" aria-hidden="true">FS</div>
+        <div class="brand-copy">
+          <p class="eyebrow">YOUTUBE · BẢN THỬ NGHIỆM</p>
+          <h1>Đọc fingerspelling</h1>
+        </div>
+        <span id="capture-badge" class="status-badge is-idle">Chưa chạy</span>
+      </header>
+
+      <section class="scope-note" aria-label="Phạm vi nhận dạng">
+        <span class="scope-icon" aria-hidden="true">i</span>
+        <p>Chỉ nhận dạng đoạn <strong>đánh vần bằng ngón tay</strong>, chưa dịch các câu ASL tự nhiên. Kết quả live là bản nháp cần xem lại.</p>
+      </section>
+
+      <section class="card source-card" aria-labelledby="source-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">NGUỒN</p>
+            <h2 id="source-heading">Video YouTube</h2>
+          </div>
+          <span id="service-badge" class="service-badge is-checking">Đang kiểm tra dịch vụ</span>
+        </div>
+        <p id="page-title" class="page-title">Chưa chọn trang video</p>
+        <p id="page-message" class="helper-text">Mở một video YouTube, rồi bấm biểu tượng extension để bắt đầu.</p>
+        <button id="refresh-tab-button" class="button button-quiet refresh-tab-button" type="button">Cấp quyền YouTube &amp; làm mới</button>
+        <label class="field-label" for="model-select">Model local</label>
+        <select id="model-select" disabled aria-label="Chọn model nhận dạng">
+          <option>Đang tải model…</option>
+        </select>
+        <p id="model-note" class="helper-text model-note">Model MiCT-RANet chưa được tích hợp trong API hiện tại.</p>
+        <div class="button-row primary-controls">
+          <button id="start-button" class="button button-primary" type="button" disabled>Bắt đầu</button>
+          <button id="stop-button" class="button button-quiet" type="button" disabled>Dừng</button>
+        </div>
+        <div class="live-window-info">
+          <div>
+            <p class="eyebrow">PHIÊN LIVE</p>
+            <p id="segment-clock" class="segment-clock">00:00</p>
+          </div>
+          <span class="window-badge">6 giây · chồng lấp 2 giây</span>
+        </div>
+        <p class="helper-text window-note">Tự gửi cửa sổ mới mỗi 6 giây; không cần dừng từng đoạn.</p>
+        <p id="capture-message" class="inline-message" role="status" aria-live="polite">Bấm Bắt đầu để cho phép extension lấy hình từ tab hiện tại.</p>
+      </section>
+
+      <section class="card draft-card" aria-labelledby="draft-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">MODEL OUTPUT</p>
+            <h2 id="draft-heading">Bản nháp live</h2>
+          </div>
+          <span id="draft-count" class="count-badge">0 chờ xem</span>
+        </div>
+        <p id="raw-output" class="raw-output">Kết quả model sẽ hiện ở đây.</p>
+        <label class="field-label" for="draft-text">Từ model nhận dạng</label>
+        <textarea id="draft-text" rows="3" placeholder="Từ gợi ý sẽ hiện ở đây…" disabled readonly></textarea>
+        <div id="draft-meta" class="draft-meta">Chưa có kết quả.</div>
+        <div class="button-row">
+          <button id="use-draft-button" class="button button-primary" type="button" disabled>Dùng gợi ý này</button>
+          <button id="discard-button" class="button button-quiet" type="button" disabled>Bỏ gợi ý</button>
+        </div>
+        <div id="request-message" class="inline-message" role="status" aria-live="polite"></div>
+      </section>
+
+      <section class="card sentence-card" aria-labelledby="sentence-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">VĂN BẢN BẠN GIỮ LẠI</p>
+            <h2 id="sentence-heading">Câu đã ghép</h2>
+          </div>
+          <span id="sentence-count" class="count-badge">0 ký tự</span>
+        </div>
+        <textarea id="sentence-text" rows="4" placeholder="Từ model nhận dạng sẽ tự ghép vào đây."></textarea>
+        <p class="helper-text">Từ model được nối tự động. Bạn có thể sửa câu trực tiếp hoặc dùng Hoàn tác.</p>
+        <div class="button-row sentence-actions">
+          <button id="copy-button" class="button button-quiet" type="button" disabled>Sao chép</button>
+          <button id="undo-button" class="button button-quiet" type="button" disabled>Hoàn tác</button>
+          <button id="clear-button" class="button button-danger" type="button" disabled>Xóa</button>
+        </div>
+      </section>
+
+      <footer class="footer-note">
+        <span class="privacy-dot" aria-hidden="true"></span>
+        <p>Chỉ gửi hình tới dịch vụ local trên máy này. Không thu âm thanh; backend xóa file tạm sau xử lý.</p>
+      </footer>
+    </main>
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>
