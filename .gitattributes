@@ -1,0 +1,6 @@
+checkpoints/bigru_ctc_motion_best.pt filter=lfs diff=lfs merge=lfs -text
+checkpoints/dgs-run011/model.safetensors filter=lfs diff=lfs merge=lfs -text
+checkpoints/unisign/how2sign_pose_only_slt.pth filter=lfs diff=lfs merge=lfs -text
+checkpoints/openfs/recognizer/best_model.pth filter=lfs diff=lfs merge=lfs -text
+checkpoints/openfs/recognizer_fsboard/best_model.pth filter=lfs diff=lfs merge=lfs -text
+checkpoints/openfs/recognizer_plus/best_model.pth filter=lfs diff=lfs merge=lfs -text

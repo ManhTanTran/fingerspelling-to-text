@@ -49,10 +49,10 @@ OpenCV codec support depends on the installed OpenCV build. The video pipeline u
 
 ## Artifacts and data
 
-- The two `.pt` checkpoints imported from `TASK3.zip` are in the ignored local `checkpoints/` directory. Keep `checkpoints/bigru_ctc_motion_best.pt` on Windows for FastAPI; never load checkpoint files supplied by an API user.
+- The runtime BiGRU checkpoint and selected ASL checkpoints are available via Git LFS. See [checkpoints/README.md](checkpoints/README.md) for setup and sources. FastAPI expects a trusted checkpoint.
 - The source `TASK3.zip` is not copied into the repository. `scripts/import_task3_archive.py` documents the safe whitelist import path.
 - The processed source is available in Drive as file ID `1dhcrbZeb3-5IshIkzatVmNO3MOTVFjJW`; `configs/storage.yaml` configures the Colab workflow to retrieve this ZIP and extract only `fsboard_test_proc_clean.npz`. Windows can use an exported 16–32 sample subset instead of downloading the full dataset. These notebook-format NPZs use pickle-backed object arrays; only load trusted artifacts.
-- Do not commit datasets, large checkpoints, model assets, credentials, or user videos. See [data/README.md](data/README.md), [checkpoints/README.md](checkpoints/README.md), and [docs/GOOGLE_DRIVE_STORAGE.md](docs/GOOGLE_DRIVE_STORAGE.md).
+- Keep datasets, additional local model assets, credentials, and user videos outside Git. See [data/README.md](data/README.md), [checkpoints/README.md](checkpoints/README.md), and [docs/GOOGLE_DRIVE_STORAGE.md](docs/GOOGLE_DRIVE_STORAGE.md).
 
 ## Commands
 
